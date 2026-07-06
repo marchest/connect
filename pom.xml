@@ -1,0 +1,217 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>dev.connect</groupId>
+    <artifactId>connect</artifactId>
+    <version>0.1.0</version>
+    <packaging>jar</packaging>
+
+    <name>Connect SSH Client</name>
+    <description>A simple, security-focused SSH client for Debian and other Linux desktops</description>
+
+    <properties>
+        <maven.compiler.release>17</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <sshd.version>2.15.0</sshd.version>
+        <bouncycastle.version>1.80</bouncycastle.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- gRPC/protobuf/guava vb. gecişli bağımlılık sürümlerini tutarlı tutar -->
+            <dependency>
+                <groupId>com.google.cloud</groupId>
+                <artifactId>libraries-bom</artifactId>
+                <version>26.84.0</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <!-- Modern, flat görünüm (açık/koyu tema) -->
+        <dependency>
+            <groupId>com.formdev</groupId>
+            <artifactId>flatlaf</artifactId>
+            <version>3.7.1</version>
+        </dependency>
+        <!-- Sesli komut: "hey" uyandırma kelimesi ile canlı konuşma tanıma -->
+        <dependency>
+            <groupId>com.google.cloud</groupId>
+            <artifactId>google-cloud-speech</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.sshd</groupId>
+            <artifactId>sshd-core</artifactId>
+            <version>${sshd.version}</version>
+        </dependency>
+        <!-- ed25519 anahtar destegi -->
+        <dependency>
+            <groupId>net.i2p.crypto</groupId>
+            <artifactId>eddsa</artifactId>
+            <version>0.3.0</version>
+        </dependency>
+        <!-- OpenSSH / PEM ozel anahtar dosyalarini (parolali dahil) okumak icin -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-simple</artifactId>
+            <version>1.7.36</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.10.2</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+            </plugin>
+            <!--
+                Bouncy Castle imzalı bir JCE sağlayıcısıdır; fat-jar içine
+                gömülünce imzası bozulur ve JCE "cannot authenticate the
+                provider BC" hatasıyla reddeder. Bu yüzden BC jar'ları
+                orijinal (imzalı) hâlleriyle target/lib altına kopyalanır
+                ve manifest Class-Path ile yüklenir.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+                <executions>
+                    <execution>
+                        <id>copy-signed-bc-jars</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>copy-dependencies</goal>
+                        </goals>
+                        <configuration>
+                            <includeGroupIds>org.bouncycastle</includeGroupIds>
+                            <outputDirectory>${project.build.directory}/lib</outputDirectory>
+                            <stripVersion>true</stripVersion>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.5.2</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <artifactSet>
+                                <excludes>
+                                    <exclude>org.bouncycastle:*</exclude>
+                                </excludes>
+                            </artifactSet>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>dev.connect.App</mainClass>
+                                    <manifestEntries>
+                                        <Class-Path>lib/bcprov-jdk18on.jar lib/bcpkix-jdk18on.jar lib/bcutil-jdk18on.jar</Class-Path>
+                                    </manifestEntries>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>META-INF/versions/9/module-info.class</exclude>
+                                        <exclude>module-info.class</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!--
+            Windows launcher build. Activate with: mvn package -Pexe
+            Wraps the shaded jar into connect.exe with the "C + arrow" icon.
+            Runs cross-platform (builds the .exe on Linux too). The target
+            machine needs Java 17+ installed, and the neighbouring lib/ folder
+            (signed Bouncy Castle jars) must sit next to connect.exe.
+        -->
+        <profile>
+            <id>exe</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>com.akathist.maven.plugins.launch4j</groupId>
+                        <artifactId>launch4j-maven-plugin</artifactId>
+                        <version>2.5.3</version>
+                        <executions>
+                            <execution>
+                                <id>build-connect-exe</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>launch4j</goal>
+                                </goals>
+                                <configuration>
+                                    <headerType>gui</headerType>
+                                    <jar>${project.build.directory}/${project.build.finalName}.jar</jar>
+                                    <outfile>${project.build.directory}/connect.exe</outfile>
+                                    <icon>${project.basedir}/packaging/connect.ico</icon>
+                                    <classPath>
+                                        <mainClass>dev.connect.App</mainClass>
+                                        <addDependencies>false</addDependencies>
+                                    </classPath>
+                                    <jre>
+                                        <minVersion>17</minVersion>
+                                        <path>%JAVA_HOME%;%PATH%</path>
+                                    </jre>
+                                    <versionInfo>
+                                        <fileVersion>0.1.0.0</fileVersion>
+                                        <txtFileVersion>0.1.0</txtFileVersion>
+                                        <fileDescription>Connect SSH Client</fileDescription>
+                                        <copyright>Connect</copyright>
+                                        <productVersion>0.1.0.0</productVersion>
+                                        <txtProductVersion>0.1.0</txtProductVersion>
+                                        <productName>Connect</productName>
+                                        <internalName>connect</internalName>
+                                        <originalFilename>connect.exe</originalFilename>
+                                    </versionInfo>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>
