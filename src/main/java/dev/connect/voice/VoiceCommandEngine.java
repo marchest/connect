@@ -40,12 +40,16 @@ import java.util.regex.Pattern;
 
 /**
  * Wake-word engine that continuously streams the microphone to Google Cloud
- * Speech-to-Text. Starts capturing a command on "hey"; on "send it" it emits
- * the captured command and returns to waiting for the wake word.
+ * Speech-to-Text. Starts capturing a command on "hey"; on "send it" the
+ * captured command is either emitted directly (no corrector configured) or
+ * first passed through the {@link CommandCorrector} — the corrected text is
+ * then shown to the user and only emitted after a second, explicit "send it"
+ * (AWAITING_CONFIRMATION). The corrected command is never executed without
+ * that confirmation; "cancel" discards it, "clear" restarts dictation.
  */
 public final class VoiceCommandEngine {
 
-    public enum State { WAITING_FOR_WAKE, CAPTURING_COMMAND }
+    public enum State { WAITING_FOR_WAKE, CAPTURING_COMMAND, CORRECTING, AWAITING_CONFIRMATION }
 
     private static final Pattern WAKE_PATTERN = Pattern.compile("(?i)\\bhey\\b");
     private static final Pattern SEND_PATTERN =
@@ -137,6 +141,7 @@ public final class VoiceCommandEngine {
 
     private final Path credentialsFile;
     private final String languageCode;
+    private final CommandCorrector corrector; // null: send raw commands without correction
     private final Consumer<State> onStateChange;
     private final Consumer<String> onTranscriptUpdate;
     private final Consumer<String> onCommandReady;
@@ -149,12 +154,22 @@ public final class VoiceCommandEngine {
 
     private State state = State.WAITING_FOR_WAKE;
     private final StringBuilder commandBuffer = new StringBuilder();
+    private String pendingCommand;    // corrected command awaiting confirmation (guarded by this)
+    private int correctionGeneration; // invalidates in-flight corrections on reset (guarded by this)
 
     public VoiceCommandEngine(Path credentialsFile, String languageCode,
                                Consumer<State> onStateChange, Consumer<String> onTranscriptUpdate,
                                Consumer<String> onCommandReady, Consumer<String> onError) {
+        this(credentialsFile, languageCode, null,
+                onStateChange, onTranscriptUpdate, onCommandReady, onError);
+    }
+
+    public VoiceCommandEngine(Path credentialsFile, String languageCode, CommandCorrector corrector,
+                               Consumer<State> onStateChange, Consumer<String> onTranscriptUpdate,
+                               Consumer<String> onCommandReady, Consumer<String> onError) {
         this.credentialsFile = credentialsFile;
         this.languageCode = languageCode;
+        this.corrector = corrector;
         this.onStateChange = onStateChange;
         this.onTranscriptUpdate = onTranscriptUpdate;
         this.onCommandReady = onCommandReady;
@@ -204,6 +219,8 @@ public final class VoiceCommandEngine {
 
     public synchronized void stop() {
         running.set(false);
+        pendingCommand = null;
+        correctionGeneration++;
         TargetDataLine line = this.microphone;
         this.microphone = null;
         if (line != null) {
@@ -227,6 +244,8 @@ public final class VoiceCommandEngine {
             return;
         }
         commandBuffer.setLength(0);
+        pendingCommand = null;
+        correctionGeneration++;
         state = State.WAITING_FOR_WAKE;
         onStateChange.accept(State.WAITING_FOR_WAKE);
     }
@@ -358,26 +377,31 @@ public final class VoiceCommandEngine {
         String transcript = result.getAlternatives(0).getTranscript();
         boolean isFinal = result.getIsFinal();
 
-        if (state == State.WAITING_FOR_WAKE) {
-            if (!isFinal) {
-                return;
-            }
-            Matcher wake = WAKE_PATTERN.matcher(transcript);
-            if (!wake.find()) {
-                return;
-            }
-            state = State.CAPTURING_COMMAND;
-            commandBuffer.setLength(0);
-            onStateChange.accept(State.CAPTURING_COMMAND);
-            String remainder = transcript.substring(wake.end()).trim();
-            if (remainder.isEmpty()) {
-                onTranscriptUpdate.accept("");
-            } else {
-                handleCapturing(remainder, true);
-            }
+        switch (state) {
+            case WAITING_FOR_WAKE -> handleWaiting(transcript, isFinal);
+            case CAPTURING_COMMAND -> handleCapturing(transcript, isFinal);
+            case CORRECTING -> handleCorrecting(transcript, isFinal);
+            case AWAITING_CONFIRMATION -> handleConfirmation(transcript, isFinal);
+        }
+    }
+
+    private void handleWaiting(String transcript, boolean isFinal) {
+        if (!isFinal) {
             return;
         }
-        handleCapturing(transcript, isFinal);
+        Matcher wake = WAKE_PATTERN.matcher(transcript);
+        if (!wake.find()) {
+            return;
+        }
+        state = State.CAPTURING_COMMAND;
+        commandBuffer.setLength(0);
+        onStateChange.accept(State.CAPTURING_COMMAND);
+        String remainder = transcript.substring(wake.end()).trim();
+        if (remainder.isEmpty()) {
+            onTranscriptUpdate.accept("");
+        } else {
+            handleCapturing(remainder, true);
+        }
     }
 
     /**
@@ -465,15 +489,22 @@ public final class VoiceCommandEngine {
         if (send.find()) {
             String before = transcript.substring(0, send.start()).trim();
             String full = join(commandBuffer.toString(), before);
-            if (isFinal) {
-                commandBuffer.setLength(0);
+            if (!isFinal) {
+                onTranscriptUpdate.accept(full);
+                return;
+            }
+            commandBuffer.setLength(0);
+            if (full.isBlank()) {
                 state = State.WAITING_FOR_WAKE;
                 onStateChange.accept(State.WAITING_FOR_WAKE);
-                if (!full.isBlank()) {
-                    onCommandReady.accept(full);
-                }
+            } else if (corrector == null) {
+                state = State.WAITING_FOR_WAKE;
+                onStateChange.accept(State.WAITING_FOR_WAKE);
+                onCommandReady.accept(full);
             } else {
-                onTranscriptUpdate.accept(full);
+                state = State.CORRECTING;
+                onStateChange.accept(State.CORRECTING);
+                startCorrection(full);
             }
             return;
         }
@@ -483,6 +514,87 @@ public final class VoiceCommandEngine {
             commandBuffer.append(combined);
         }
         onTranscriptUpdate.accept(combined);
+    }
+
+    /** While the correction call is in flight only "cancel" is honored. */
+    private void handleCorrecting(String transcript, boolean isFinal) {
+        if (isFinal && CANCEL_PATTERN.matcher(transcript).find()) {
+            abortPending();
+        }
+    }
+
+    /**
+     * The corrected command is on screen; "send it" runs it, "cancel"
+     * discards it, "clear" restarts dictation. Anything else is ignored —
+     * the user can also edit the text box by hand and press Enter there.
+     */
+    private void handleConfirmation(String transcript, boolean isFinal) {
+        if (!isFinal) {
+            return;
+        }
+        if (CANCEL_PATTERN.matcher(transcript).find()) {
+            abortPending();
+            return;
+        }
+        if (CLEAR_PATTERN.matcher(transcript).find()) {
+            pendingCommand = null;
+            correctionGeneration++;
+            commandBuffer.setLength(0);
+            state = State.CAPTURING_COMMAND;
+            onStateChange.accept(State.CAPTURING_COMMAND);
+            onTranscriptUpdate.accept("");
+            return;
+        }
+        if (SEND_PATTERN.matcher(transcript).find()) {
+            String command = pendingCommand;
+            pendingCommand = null;
+            state = State.WAITING_FOR_WAKE;
+            onStateChange.accept(State.WAITING_FOR_WAKE);
+            if (command != null && !command.isBlank()) {
+                onCommandReady.accept(command);
+            }
+        }
+    }
+
+    private void abortPending() {
+        pendingCommand = null;
+        correctionGeneration++;
+        commandBuffer.setLength(0);
+        state = State.WAITING_FOR_WAKE;
+        onStateChange.accept(State.WAITING_FOR_WAKE);
+        onTranscriptUpdate.accept("");
+    }
+
+    /** Runs the corrector off-thread; caller holds the lock and has set state to CORRECTING. */
+    private void startCorrection(String rawCommand) {
+        final int generation = ++correctionGeneration;
+        Thread t = new Thread(() -> {
+            String corrected = null;
+            String error = null;
+            try {
+                corrected = corrector.correct(rawCommand);
+            } catch (Exception e) {
+                AppLog.error("Command correction failed", e);
+                error = describe(e);
+            }
+            deliverCorrection(generation, rawCommand, corrected, error);
+        }, "voice-correction");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private synchronized void deliverCorrection(int generation, String rawCommand,
+                                                String corrected, String error) {
+        if (generation != correctionGeneration || state != State.CORRECTING) {
+            return; // canceled or superseded while the call was in flight
+        }
+        if (error != null) {
+            onError.accept("Correction failed (" + error + "); showing the raw transcript");
+        }
+        pendingCommand = (corrected == null || corrected.isBlank()) ? rawCommand : corrected;
+        state = State.AWAITING_CONFIRMATION;
+        onStateChange.accept(State.AWAITING_CONFIRMATION);
+        onTranscriptUpdate.accept(pendingCommand);
     }
 
     private static String join(String a, String b) {

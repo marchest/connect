@@ -13,8 +13,20 @@ dependencies.
 - **Password or public-key** authentication (OpenSSH-format ed25519 / ECDSA / RSA
   key files, including passphrase-protected files).
 - Interactive shell (PTY); ANSI escape sequences are filtered and shown as plain text.
-- **Optional voice commands:** say "hey", speak a command, and say "send it" to run
-  it (requires a Google Cloud Speech-to-Text service account key).
+- **Optional voice commands:** say "hey", speak a command, and say "send it"
+  (requires a Google Cloud service account key with Speech-to-Text access).
+  The transcript is then cleaned up by a **Gemini model on Vertex AI** acting
+  as a Linux-admin assistant (fixes speech-to-text garbling such as
+  "grab error var log" → `grep error /var/log`); the corrected command is
+  shown in the box and only runs after you confirm with a second "send it"
+  (or edit it and press Enter). Say "cancel" to discard, "clear" to redictate.
+  - Requirements: the Vertex AI API enabled in the project and the
+    "Vertex AI User" role on the service account. If the correction call
+    fails, the raw transcript is shown instead (still requiring confirmation).
+  - Tuning via `~/.config/connect/settings.properties`:
+    `voice.correction=off` disables the corrector (old direct-send behavior),
+    `voice.correctionModel` (default `gemini-2.5-flash`) and
+    `voice.correctionLocation` (default `us-central1`) override the model.
 
 ## Security
 
