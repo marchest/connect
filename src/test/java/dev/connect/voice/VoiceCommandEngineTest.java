@@ -8,8 +8,12 @@ import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -148,6 +152,109 @@ class VoiceCommandEngineTest {
         java.lang.reflect.Field f = VoiceCommandEngine.class.getDeclaredField("running");
         f.setAccessible(true);
         ((java.util.concurrent.atomic.AtomicBoolean) f.get(engine)).set(value);
+    }
+
+    // ---- Correction + confirmation flow (with a CommandCorrector configured) ----
+
+    /**
+     * Engine wired with a corrector. The correction result arrives on a
+     * background thread, so callback lists are thread-safe and
+     * {@code confirmationReached} signals when AWAITING_CONFIRMATION arrives.
+     */
+    private record CorrectingEngine(VoiceCommandEngine instance,
+                                     List<VoiceCommandEngine.State> states,
+                                     List<String> transcripts, List<String> commands,
+                                     List<String> errors, CountDownLatch confirmationReached) {
+    }
+
+    private CorrectingEngine newCorrectingEngine(CommandCorrector corrector) {
+        List<VoiceCommandEngine.State> states = new CopyOnWriteArrayList<>();
+        List<String> transcripts = new CopyOnWriteArrayList<>();
+        List<String> commands = new CopyOnWriteArrayList<>();
+        List<String> errors = new CopyOnWriteArrayList<>();
+        CountDownLatch confirmationReached = new CountDownLatch(1);
+        VoiceCommandEngine engine = new VoiceCommandEngine(Path.of("unused.json"), "en-US", corrector,
+                s -> {
+                    states.add(s);
+                    if (s == VoiceCommandEngine.State.AWAITING_CONFIRMATION) {
+                        confirmationReached.countDown();
+                    }
+                },
+                transcripts::add, commands::add, errors::add);
+        return new CorrectingEngine(engine, states, transcripts, commands, errors, confirmationReached);
+    }
+
+    private CorrectingEngine dictateAndAwaitCorrection(CommandCorrector corrector,
+                                                        String spoken) throws Exception {
+        CorrectingEngine e = newCorrectingEngine(corrector);
+        feed(e.instance(), "hey", true);
+        feed(e.instance(), spoken, true);
+        feed(e.instance(), "send it", true);
+        assertTrue(e.confirmationReached().await(5, TimeUnit.SECONDS),
+                "correction never reached AWAITING_CONFIRMATION");
+        return e;
+    }
+
+    @Test
+    void correctedCommandIsShownButNotSentUntilConfirmed() throws Exception {
+        CorrectingEngine e = dictateAndAwaitCorrection(raw -> "grep error /var/log/syslog",
+                "grab error var log syslog");
+
+        // Corrected text is displayed, nothing sent yet
+        assertTrue(e.commands().isEmpty(), "command must not run before confirmation");
+        assertEquals("grep error /var/log/syslog", e.transcripts().get(e.transcripts().size() - 1));
+
+        feed(e.instance(), "send it", true);
+        assertEquals(List.of("grep error /var/log/syslog"), e.commands());
+        assertEquals(VoiceCommandEngine.State.WAITING_FOR_WAKE,
+                e.states().get(e.states().size() - 1));
+    }
+
+    @Test
+    void cancelDuringConfirmationDiscardsCorrectedCommand() throws Exception {
+        CorrectingEngine e = dictateAndAwaitCorrection(raw -> "rm -rf /tmp/build",
+                "remove the build directory");
+
+        feed(e.instance(), "cancel", true);
+        feed(e.instance(), "send it", true); // no longer capturing; must be ignored
+
+        assertTrue(e.commands().isEmpty());
+        assertEquals(VoiceCommandEngine.State.WAITING_FOR_WAKE,
+                e.states().get(e.states().size() - 1));
+    }
+
+    @Test
+    void correctionFailureFallsBackToRawTranscript() throws Exception {
+        CorrectingEngine e = dictateAndAwaitCorrection(raw -> {
+            throw new java.io.IOException("no network");
+        }, "list all files");
+
+        assertFalse(e.errors().isEmpty(), "correction failure must be reported");
+        assertEquals("list all files", e.transcripts().get(e.transcripts().size() - 1));
+
+        feed(e.instance(), "send it", true);
+        assertEquals(List.of("list all files"), e.commands());
+    }
+
+    @Test
+    void clearDuringConfirmationRestartsDictation() throws Exception {
+        CorrectingEngine e = dictateAndAwaitCorrection(raw -> "ls -la", "list all files");
+
+        feed(e.instance(), "clear", true);
+        assertEquals(VoiceCommandEngine.State.CAPTURING_COMMAND,
+                e.states().get(e.states().size() - 1));
+        assertTrue(e.commands().isEmpty());
+    }
+
+    @Test
+    void withoutCorrectorCommandsAreSentDirectly() throws Exception {
+        // The 6-arg constructor keeps the original single-step behavior
+        Engine e = newEngine();
+        feed(e.instance(), "hey", true);
+        feed(e.instance(), "echo hi", true);
+        feed(e.instance(), "send it", true);
+        assertEquals(List.of("echo hi"), e.commands());
+        assertFalse(e.states().contains(VoiceCommandEngine.State.AWAITING_CONFIRMATION));
     }
 
     @Test

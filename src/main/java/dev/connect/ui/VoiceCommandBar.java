@@ -2,6 +2,7 @@ package dev.connect.ui;
 
 import dev.connect.settings.SettingsStore;
 import dev.connect.util.AppLog;
+import dev.connect.voice.GeminiCommandCorrector;
 import dev.connect.voice.VoiceCommandEngine;
 import dev.connect.voice.VoiceCommandEngine.State;
 
@@ -28,14 +29,23 @@ import java.util.function.Consumer;
 
 /**
  * Voice command bar: activated by the "hey" wake word, it shows the spoken
- * command live and sends it when you say "send it". The text field can also be
- * edited by hand: if speech-to-text mishears (or the microphone cannot be
- * opened at all), you can type the command and press Enter or click "Send".
+ * command live. Saying "send it" first runs the transcript through the Gemini
+ * command corrector (Vertex AI, same service-account key as speech); the
+ * corrected command is shown in the box and only sent after a second "send it"
+ * confirmation. The text field can also be edited by hand: if speech-to-text
+ * mishears (or the microphone cannot be opened at all), you can type the
+ * command and press Enter or click "Send".
  */
 public final class VoiceCommandBar extends JPanel {
 
     private static final String LANGUAGE_CODE = "en-US";
     private static final String CREDENTIALS_SETTING_KEY = "googleCredentialsPath";
+    /** Set to "off" in settings.properties to disable Gemini command correction. */
+    private static final String CORRECTION_SETTING_KEY = "voice.correction";
+    private static final String CORRECTION_MODEL_KEY = "voice.correctionModel";
+    private static final String CORRECTION_LOCATION_KEY = "voice.correctionLocation";
+    private static final String DEFAULT_CORRECTION_MODEL = "gemini-2.5-flash";
+    private static final String DEFAULT_CORRECTION_LOCATION = "us-central1";
     private static final String IDLE_PLACEHOLDER =
             "Say 'hey', or type a command and press Enter";
     private static final String LISTENING_PLACEHOLDER = "Listening…";
@@ -53,6 +63,7 @@ public final class VoiceCommandBar extends JPanel {
     private final JButton micToggle = new JButton(MIC_ON);
 
     private VoiceCommandEngine engine;
+    private GeminiCommandCorrector corrector;
     private boolean muted = true;
     private volatile boolean userEditing = false;
 
@@ -155,18 +166,31 @@ public final class VoiceCommandBar extends JPanel {
             micToggle.setText(MIC_ON);
             return;
         }
-        engine = new VoiceCommandEngine(credentialsFile, LANGUAGE_CODE,
+        corrector = buildCorrector(credentialsFile);
+        engine = new VoiceCommandEngine(credentialsFile, LANGUAGE_CODE, corrector,
                 this::handleStateChange, this::handleTranscript, this::handleCommandReady, this::handleError);
         try {
             engine.start();
         } catch (LineUnavailableException e) {
             AppLog.error("Could not start microphone", e);
             onStatus.accept("Could not start microphone: " + e.getMessage());
-            engine = null;
+            stopEngine();
             muted = true;
             micToggle.setText(MIC_ON);
             setStatus(STATUS_OFF, Color.GRAY);
         }
+    }
+
+    /** Gemini corrector using the same service-account key; null when disabled in settings. */
+    private GeminiCommandCorrector buildCorrector(Path credentialsFile) {
+        if ("off".equalsIgnoreCase(settings.get(CORRECTION_SETTING_KEY))) {
+            return null;
+        }
+        String model = settings.get(CORRECTION_MODEL_KEY);
+        String location = settings.get(CORRECTION_LOCATION_KEY);
+        return new GeminiCommandCorrector(credentialsFile,
+                model != null ? model : DEFAULT_CORRECTION_MODEL,
+                location != null ? location : DEFAULT_CORRECTION_LOCATION);
     }
 
     private void stopEngine() {
@@ -174,6 +198,11 @@ public final class VoiceCommandBar extends JPanel {
         this.engine = null;
         if (e != null) {
             e.stop();
+        }
+        GeminiCommandCorrector c = this.corrector;
+        this.corrector = null;
+        if (c != null) {
+            c.close();
         }
     }
 
@@ -208,6 +237,13 @@ public final class VoiceCommandBar extends JPanel {
                     transcriptField.putClientProperty("JTextField.placeholderText", LISTENING_PLACEHOLDER);
                     transcriptField.setText("");
                     setStatus("Listening", new Color(0x27AE60));
+                    Toolkit.getDefaultToolkit().beep();
+                }
+                case CORRECTING -> setStatus("Correcting…", new Color(0xF2994A));
+                case AWAITING_CONFIRMATION -> {
+                    setStatus("Confirm", new Color(0x9B51E0));
+                    onStatus.accept("Corrected command ready — say 'send it' to run it, "
+                            + "'cancel' to discard, or edit the box and press Enter.");
                     Toolkit.getDefaultToolkit().beep();
                 }
             }
